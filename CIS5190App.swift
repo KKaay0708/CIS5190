@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import SwiftData
 
 @main
 struct CIS5190App: App {
@@ -13,5 +14,6 @@ struct CIS5190App: App {
         WindowGroup {
             ContentView()
         }
+        .modelContainer(for: PhotoAsset.self)
     }
 }

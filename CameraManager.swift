@@ -1,30 +1,40 @@
 import SwiftUI
 import AVFoundation
 import Combine
+import CoreLocation
+import ImageIO
 
+@MainActor
 final class CameraManager: NSObject, ObservableObject {
 
-    // Photos captured in this session
-    @Published var capturedImages: [UIImage] = []
+    @Published var capturedSamples: [CapturedSample] = []
+    nonisolated(unsafe) private let session = AVCaptureSession()
+    nonisolated(unsafe) private let photoOutput = AVCapturePhotoOutput()
+    nonisolated(unsafe) private let videoOutput = AVCaptureVideoDataOutput()
 
-    private let session = AVCaptureSession()
-    private let photoOutput = AVCapturePhotoOutput()
-    private let videoOutput = AVCaptureVideoDataOutput()
-
-    private var videoDeviceInput: AVCaptureDeviceInput?
+    nonisolated(unsafe) private var videoDeviceInput: AVCaptureDeviceInput?
     private let sessionQueue = DispatchQueue(label: "CameraSessionQueue")
+    
+    private let locationManager = CLLocationManager()
 
     // MARK: - Live preview stream (CIImage)
     private var previewContinuation: AsyncStream<CIImage>.Continuation?
 
     public var previewStream: AsyncStream<CIImage> {
         AsyncStream { continuation in
-            previewContinuation = continuation
+            DispatchQueue.main.async { [weak self] in
+                self?.previewContinuation = continuation
+            }
         }
     }
 
     // MARK: - Configure camera session
     public func configure() async throws {
+        DispatchQueue.main.async {
+            self.locationManager.requestWhenInUseAuthorization()
+            self.locationManager.startUpdatingLocation()
+        }
+
         try await requestCameraAccess()
 
         try await withCheckedThrowingContinuation { continuation in
@@ -136,15 +146,56 @@ final class CameraManager: NSObject, ObservableObject {
     public func capturePhoto() {
         sessionQueue.async {
             let settings = AVCapturePhotoSettings()
-            settings.isHighResolutionPhotoEnabled = true
+
+            if self.photoOutput.isHighResolutionCaptureEnabled {
+                settings.isHighResolutionPhotoEnabled = true
+            }
+
+            let desired: AVCapturePhotoOutput.QualityPrioritization = .quality
+            let maxQ = self.photoOutput.maxPhotoQualityPrioritization
+            settings.photoQualityPrioritization = self.clampQuality(desired, max: maxQ)
+
+            if let location = self.locationManager.location {
+                settings.metadata = [
+                    kCGImagePropertyGPSDictionary as String: [
+                        kCGImagePropertyGPSLatitude as String: abs(location.coordinate.latitude),
+                        kCGImagePropertyGPSLatitudeRef as String: location.coordinate.latitude >= 0 ? "N" : "S",
+                        kCGImagePropertyGPSLongitude as String: abs(location.coordinate.longitude),
+                        kCGImagePropertyGPSLongitudeRef as String: location.coordinate.longitude >= 0 ? "E" : "W"
+                    ]
+                ]
+            }
+
             self.photoOutput.capturePhoto(with: settings, delegate: self)
         }
+    }
+    
+    private func clampQuality(_ desired: AVCapturePhotoOutput.QualityPrioritization,
+                              max: AVCapturePhotoOutput.QualityPrioritization)
+    -> AVCapturePhotoOutput.QualityPrioritization {
+        if desired == .quality && max != .quality { return max }
+        if desired == .balanced && max == .speed { return .speed }
+        return desired
+    }
+
+    
+    nonisolated private func extractCoordinate(from metadata: [String: Any]) -> CLLocationCoordinate2D? {
+        guard let gps = metadata[kCGImagePropertyGPSDictionary as String] as? [String: Any],
+              let lat = gps[kCGImagePropertyGPSLatitude as String] as? Double,
+              let lon = gps[kCGImagePropertyGPSLongitude as String] as? Double,
+              let latRef = gps[kCGImagePropertyGPSLatitudeRef as String] as? String,
+              let lonRef = gps[kCGImagePropertyGPSLongitudeRef as String] as? String
+        else { return nil }
+
+        let latitude = (latRef == "S") ? -lat : lat
+        let longitude = (lonRef == "W") ? -lon : lon
+        return CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
     }
 }
 
 // MARK: - Photo delegate
 extension CameraManager: AVCapturePhotoCaptureDelegate {
-    func photoOutput(
+    nonisolated func photoOutput(
         _ output: AVCapturePhotoOutput,
         didFinishProcessingPhoto photo: AVCapturePhoto,
         error: Error?
@@ -158,22 +209,28 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
               let image = UIImage(data: data) else {
             return
         }
+        let coord = extractCoordinate(from: photo.metadata)
 
         DispatchQueue.main.async {
-            self.capturedImages.append(image)
+            self.capturedSamples.append(
+                CapturedSample(image: image, coordinate: coord)
+            )
         }
     }
 }
 
 // MARK: - Live preview delegate
 extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
-    func captureOutput(
+    nonisolated func captureOutput(
         _ output: AVCaptureOutput,
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let ciImage = CIImage(cvPixelBuffer: buffer)
-        previewContinuation?.yield(ciImage)
+        DispatchQueue.main.async { [weak self] in
+            self?.previewContinuation?.yield(ciImage)
+        }
     }
 }
+
